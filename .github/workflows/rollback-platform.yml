@@ -1,0 +1,92 @@
+name: Manual Safe Platform Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Incident ticket or reason for rollback'
+        required: true
+        type: string
+      target_slot:
+        description: 'Standby slot to switch traffic back to (blue or green)'
+        required: true
+        type: choice
+        options:
+          - blue
+          - green
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-ticketflow-platform
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    runs-on: ubuntu-24.04
+    environment:
+      name: prod-ga-100
+      url: ${{ vars.PROD_PUBLIC_URL }}
+    steps:
+      - name: Configure SSH safely
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+
+      - name: Verify standby slot readiness and switch traffic (Zero Data Loss)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          PROD_SERVER_NAME: ${{ vars.PROD_SERVER_NAME }}
+          TARGET_SLOT: ${{ inputs.target_slot }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REASON" =~ ^[A-Za-z0-9._\ -]+$ ]]; then
+            echo "ERROR: Invalid characters in rollback reason. Allowed: letters, digits, space, '.', '_', '-'." >&2
+            exit 1
+          fi
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts"
+          if [[ "$TARGET_SLOT" == "blue" ]]; then
+            CATALOG_PORT=10201
+            ORDERING_PORT=10202
+          else
+            CATALOG_PORT=10221
+            ORDERING_PORT=10222
+          fi
+
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "set -euo pipefail
+             # 1. Verify standby slot is healthy BEFORE switching traffic!
+             bash /opt/ticketflow-l10/current/deploy/scripts/wait-for-ready.sh 'http://127.0.0.1:${CATALOG_PORT}/health/ready' 10 2
+             bash /opt/ticketflow-l10/current/deploy/scripts/wait-for-ready.sh 'http://127.0.0.1:${ORDERING_PORT}/health/ready' 10 2
+
+             # 2. Switch 100% traffic to standby slot WITHOUT touching SQL Server data
+             bash /opt/ticketflow-l10/current/deploy/scripts/render-canary-weight.sh 0 /opt/ticketflow-l10/current/deploy/nginx/canary-template.conf '${PROD_SERVER_NAME}' '${TARGET_SLOT}'
+
+             # 3. Record active slot atomically and append audit log
+             mkdir -p /opt/ticketflow-l10/state /opt/ticketflow-l10/logs
+             printf '%s\n' '${TARGET_SLOT}' > /opt/ticketflow-l10/state/active-slot.tmp
+             mv -f /opt/ticketflow-l10/state/active-slot.tmp /opt/ticketflow-l10/state/active-slot
+             echo \"\$(date -u +%Y-%m-%dT%H:%M:%SZ) manual_rollback target_slot=${TARGET_SLOT} reason=${REASON}\" >> /opt/ticketflow-l10/logs/deployments.log"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+      - name: Publish rollback summary
+        if: always()
+        run: |
+          {
+            echo "## Manual Data-Safe Rollback"
+            echo "- Target slot: \`${{ inputs.target_slot }}\`"
+            echo "- Reason: ${{ inputs.reason }}"
+            echo "- SQL Server data: Untouched (Zero Data Loss)"
+            echo "- Status: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

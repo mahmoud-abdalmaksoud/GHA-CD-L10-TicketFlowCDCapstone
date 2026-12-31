@@ -1,0 +1,211 @@
+name: Reusable VPS Slot Deploy
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      environment_name:
+        required: true
+        type: string
+      target_slot:
+        required: true
+        type: string
+      aspnetcore_environment:
+        required: true
+        type: string
+      catalog_port:
+        required: true
+        type: string
+      ordering_port:
+        required: true
+        type: string
+      web_port:
+        required: true
+        type: string
+      canary_error_rate_percent:
+        required: false
+        type: string
+        default: '0'
+      simulate_latency_ms:
+        required: false
+        type: string
+        default: '0'
+      simulate_dep_down:
+        required: false
+        type: string
+        default: 'false'
+      allow_contract_migration:
+        required: false
+        type: string
+        default: 'false'
+    secrets:
+      VPS_HOST:
+        required: true
+      VPS_USER:
+        required: true
+      VPS_SSH_KEY:
+        required: true
+      VPS_KNOWN_HOSTS:
+        required: true
+      MSSQL_SA_PASSWORD:
+        required: true
+      DB_MIGRATOR_USER:
+        required: true
+      DB_MIGRATOR_PASSWORD:
+        required: true
+      TF_APP_USER_PASSWORD:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment_name }}
+    steps:
+      - name: Download immutable release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p ./bundle
+          gh release download "${{ inputs.release_tag }}" \
+            --repo "${{ github.repository }}" \
+            --dir ./bundle
+
+      - name: Verify SHA256 checksums and unpack deploy bundle
+        run: |
+          set -euo pipefail
+          cd ./bundle
+          sha256sum -c SHA256SUMS
+          mkdir -p ./unpacked/deploy
+          tar -xzf deploy-bundle.tar.gz -C ./unpacked/deploy
+          cp release-manifest.json migrate.sql docker-compose.db.yml docker-compose.slot.yml SHA256SUMS ./unpacked/
+
+      - name: Guard against destructive SQL
+        env:
+          ALLOW_CONTRACT_MIGRATION: ${{ inputs.allow_contract_migration }}
+        run: bash ./bundle/unpacked/deploy/scripts/check-destructive-sql.sh ./bundle/unpacked/migrate.sql
+
+      - name: Configure SSH safely
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Copy bundle to VPS and deploy slot
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+          MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD }}
+          DB_MIGRATOR_USER: ${{ secrets.DB_MIGRATOR_USER }}
+          DB_MIGRATOR_PASSWORD: ${{ secrets.DB_MIGRATOR_PASSWORD }}
+          TF_APP_USER_PASSWORD: ${{ secrets.TF_APP_USER_PASSWORD }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ENV_NAME: ${{ inputs.environment_name }}
+          TARGET_SLOT: ${{ inputs.target_slot }}
+          ASPNETCORE_ENVIRONMENT: ${{ inputs.aspnetcore_environment }}
+          CATALOG_PORT: ${{ inputs.catalog_port }}
+          ORDERING_PORT: ${{ inputs.ordering_port }}
+          WEB_PORT: ${{ inputs.web_port }}
+          CANARY_ERROR_RATE_PERCENT: ${{ inputs.canary_error_rate_percent }}
+          SIMULATE_LATENCY_MS: ${{ inputs.simulate_latency_ms }}
+          SIMULATE_DEP_DOWN: ${{ inputs.simulate_dep_down }}
+          ALLOW_CONTRACT_MIGRATION: ${{ inputs.allow_contract_migration }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts"
+          REMOTE_TMP="/tmp/ticketflow-l10-${RELEASE_TAG}-${GITHUB_RUN_ID}"
+
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" "rm -rf '${REMOTE_TMP}' && mkdir -p '${REMOTE_TMP}'"
+          scp ${SSH_OPTS} -r ./bundle/unpacked/. "${VPS_USER}@${VPS_HOST}:${REMOTE_TMP}/"
+
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "GH_TOKEN='${GH_TOKEN}' GH_ACTOR='${GH_ACTOR}' \
+             MSSQL_SA_PASSWORD='${MSSQL_SA_PASSWORD}' \
+             DB_MIGRATOR_USER='${DB_MIGRATOR_USER}' \
+             DB_MIGRATOR_PASSWORD='${DB_MIGRATOR_PASSWORD}' \
+             TF_APP_USER_PASSWORD='${TF_APP_USER_PASSWORD}' \
+             ALLOW_CONTRACT_MIGRATION='${ALLOW_CONTRACT_MIGRATION}' \
+             bash -s" <<EOF
+          set -euo pipefail
+          BASE_DIR="/opt/ticketflow-l10"
+          mkdir -p "\${BASE_DIR}/config" "\${BASE_DIR}/runtime-config" "\${BASE_DIR}/state" "\${BASE_DIR}/logs"
+
+          # Atomic immutable release placement
+          bash "${REMOTE_TMP}/deploy/scripts/atomic-release.sh" "${RELEASE_TAG}" "${REMOTE_TMP}"
+          rm -rf "${REMOTE_TMP}"
+
+          # Ensure isolated DB container & network are running
+          docker compose -p ticketflow-l10-db -f "\${BASE_DIR}/current/docker-compose.db.yml" up -d
+
+          # Backup (verified with RESTORE VERIFYONLY) + least-privilege migration
+          bash "\${BASE_DIR}/current/deploy/scripts/backup-and-migrate.sh" "${RELEASE_TAG}" "\${BASE_DIR}/current/migrate.sql"
+
+          # Staging-only seed data (NEVER runs on Production!)
+          if [[ "${ENV_NAME}" == "staging" && -f "\${BASE_DIR}/current/deploy/scripts/seed-staging-only.sql" ]]; then
+            docker cp "\${BASE_DIR}/current/deploy/scripts/seed-staging-only.sql" ticketflow-l10-sqlserver:/tmp/seed-staging.sql
+            docker exec -e "SQLCMDPASSWORD=\${DB_MIGRATOR_PASSWORD}" ticketflow-l10-sqlserver \
+              /opt/mssql-tools18/bin/sqlcmd -S localhost -U "\${DB_MIGRATOR_USER}" -C -b -r 1 -I \
+              -d TicketFlowDb -i /tmp/seed-staging.sql
+            docker exec ticketflow-l10-sqlserver rm -f /tmp/seed-staging.sql >/dev/null 2>&1 || true
+          fi
+
+          # Prepare runtime config directories (no single-file bind mounts!)
+          if [[ ! -f "\${BASE_DIR}/config/features.json" ]]; then
+            cp "\${BASE_DIR}/current/deploy/config/features.json" "\${BASE_DIR}/config/features.json"
+            chmod 0644 "\${BASE_DIR}/config/features.json"
+          fi
+          if [[ "${ENV_NAME}" == "staging" ]]; then
+            cp "\${BASE_DIR}/current/deploy/config/staging.config.json" "\${BASE_DIR}/runtime-config/config.json.tmp"
+          else
+            cp "\${BASE_DIR}/current/deploy/config/production.config.json" "\${BASE_DIR}/runtime-config/config.json.tmp"
+          fi
+          chmod 0644 "\${BASE_DIR}/runtime-config/config.json.tmp"
+          mv -f "\${BASE_DIR}/runtime-config/config.json.tmp" "\${BASE_DIR}/runtime-config/config.json"
+
+          # Read immutable digests from release-manifest.json
+          export CATALOG_IMAGE="\$(jq -er '.catalog_image' "\${BASE_DIR}/current/release-manifest.json")"
+          export ORDERING_IMAGE="\$(jq -er '.ordering_image' "\${BASE_DIR}/current/release-manifest.json")"
+          export WEB_IMAGE="\$(jq -er '.web_image' "\${BASE_DIR}/current/release-manifest.json")"
+          export APP_VERSION="\$(jq -er '.version' "\${BASE_DIR}/current/release-manifest.json")"
+          export GIT_SHA="\$(jq -er '.git_sha' "\${BASE_DIR}/current/release-manifest.json")"
+          export DEPLOYMENT_SLOT="${TARGET_SLOT}"
+          export ASPNETCORE_ENVIRONMENT="${ASPNETCORE_ENVIRONMENT}"
+          export CATALOG_PORT="${CATALOG_PORT}"
+          export ORDERING_PORT="${ORDERING_PORT}"
+          export WEB_PORT="${WEB_PORT}"
+          export CONFIG_DIR="\${BASE_DIR}/config"
+          export SPA_CONFIG_DIR="\${BASE_DIR}/runtime-config"
+          export CANARY_ERROR_RATE_PERCENT="${CANARY_ERROR_RATE_PERCENT}"
+          export SIMULATE_LATENCY_MS="${SIMULATE_LATENCY_MS}"
+          export SIMULATE_DEP_DOWN="${SIMULATE_DEP_DOWN}"
+
+          # Authenticate to GHCR if token provided
+          if [[ -n "\${GH_TOKEN:-}" ]]; then
+            printf '%s' "\${GH_TOKEN}" | docker login ghcr.io -u "\${GH_ACTOR}" --password-stdin >/dev/null
+          fi
+
+          docker compose -p "ticketflow-l10-${TARGET_SLOT}" -f "\${BASE_DIR}/current/docker-compose.slot.yml" pull
+          docker compose -p "ticketflow-l10-${TARGET_SLOT}" -f "\${BASE_DIR}/current/docker-compose.slot.yml" up -d
+
+          # Verify BOTH CatalogApi and OrderingApi readiness directly on loopback
+          bash "\${BASE_DIR}/current/deploy/scripts/wait-for-ready.sh" "http://127.0.0.1:${CATALOG_PORT}/health/ready" 30 2
+          bash "\${BASE_DIR}/current/deploy/scripts/wait-for-ready.sh" "http://127.0.0.1:${ORDERING_PORT}/health/ready" 30 2
+          EOF
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

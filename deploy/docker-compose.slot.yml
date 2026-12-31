@@ -1,0 +1,91 @@
+services:
+  catalog-api:
+    image: "${CATALOG_IMAGE:?CATALOG_IMAGE is required}"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 384m
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Production}"
+      APP_VERSION: "${APP_VERSION:?APP_VERSION is required}"
+      GIT_SHA: "${GIT_SHA:?GIT_SHA is required}"
+      DEPLOYMENT_SLOT: "${DEPLOYMENT_SLOT:?DEPLOYMENT_SLOT is required}"
+      CANARY_ERROR_RATE_PERCENT: "${CANARY_ERROR_RATE_PERCENT:-0}"
+      SIMULATE_LATENCY_MS: "${SIMULATE_LATENCY_MS:-0}"
+      SIMULATE_DEP_DOWN: "${SIMULATE_DEP_DOWN:-false}"
+      TICKETFLOW_DB_CONNECTION: "Server=ticketflow-l10-sqlserver,1433;Database=TicketFlowDb;User Id=tf_app_user;Password=${TF_APP_USER_PASSWORD:?TF_APP_USER_PASSWORD is required};TrustServerCertificate=True;"
+    networks:
+      - ticketflow-l10-net
+    ports:
+      - "127.0.0.1:${CATALOG_PORT:?CATALOG_PORT is required}:8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  ordering-api:
+    image: "${ORDERING_IMAGE:?ORDERING_IMAGE is required}"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 384m
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      catalog-api:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Production}"
+      APP_VERSION: "${APP_VERSION:?APP_VERSION is required}"
+      GIT_SHA: "${GIT_SHA:?GIT_SHA is required}"
+      DEPLOYMENT_SLOT: "${DEPLOYMENT_SLOT:?DEPLOYMENT_SLOT is required}"
+      CANARY_ERROR_RATE_PERCENT: "${CANARY_ERROR_RATE_PERCENT:-0}"
+      SIMULATE_LATENCY_MS: "${SIMULATE_LATENCY_MS:-0}"
+      SIMULATE_DEP_DOWN: "${SIMULATE_DEP_DOWN:-false}"
+      DOTNET_USE_POLLING_FILE_WATCHER: "true"
+      TICKETFLOW_DB_CONNECTION: "Server=ticketflow-l10-sqlserver,1433;Database=TicketFlowDb;User Id=tf_app_user;Password=${TF_APP_USER_PASSWORD:?TF_APP_USER_PASSWORD is required};TrustServerCertificate=True;"
+    networks:
+      - ticketflow-l10-net
+    volumes:
+      - "${CONFIG_DIR:-./config}:/app/config:ro"
+    ports:
+      - "127.0.0.1:${ORDERING_PORT:?ORDERING_PORT is required}:8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  web:
+    image: "${WEB_IMAGE:?WEB_IMAGE is required}"
+    restart: unless-stopped
+    mem_limit: 128m
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      catalog-api:
+        condition: service_healthy
+      ordering-api:
+        condition: service_healthy
+    volumes:
+      - "${SPA_CONFIG_DIR:-./runtime-config}:/usr/share/nginx/html/assets/runtime:ro"
+    networks:
+      - ticketflow-l10-net
+    ports:
+      - "127.0.0.1:${WEB_PORT:?WEB_PORT is required}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  ticketflow-l10-net:
+    external: true
+    name: ticketflow-l10-net

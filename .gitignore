@@ -1,0 +1,27 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+TestResults/
+*.trx
+
+# Angular / Node
+node_modules/
+dist/
+.angular/
+npm-debug.log*
+
+# Secrets & local env
+.env
+.env.local
+*.pem
+*.key
+*_ed25519*
+
+# Database backups & runtime logs
+*.bak
+*.log
+playwright-report/
+test-results/

@@ -1,0 +1,114 @@
+name: CI Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase image owner
+        id: meta
+        run: |
+          OWNER_LOWER="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          echo "owner=${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run Unit Tests
+        run: dotnet test tests/TicketFlow.UnitTests/TicketFlow.UnitTests.csproj -c Release
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Catalog API
+        id: build-catalog
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: src/TicketFlow.CatalogApi/Dockerfile
+          push: true
+          tags: ghcr.io/${{ steps.meta.outputs.owner }}/ticketflow-l10-catalog:${{ github.ref_name }}
+
+      - name: Build and push Ordering API
+        id: build-ordering
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: src/TicketFlow.OrderingApi/Dockerfile
+          push: true
+          tags: ghcr.io/${{ steps.meta.outputs.owner }}/ticketflow-l10-ordering:${{ github.ref_name }}
+
+      - name: Build and push Angular Web (Single Immutable Image)
+        id: build-web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: src/ticketflow-web/Dockerfile
+          build-args: ANGULAR_CONFIG=production
+          push: true
+          tags: ghcr.io/${{ steps.meta.outputs.owner }}/ticketflow-l10-web:${{ github.ref_name }}
+
+      - name: Package immutable release assets and checksums
+        env:
+          OWNER: ${{ steps.meta.outputs.owner }}
+          CATALOG_DIGEST: ${{ steps.build-catalog.outputs.digest }}
+          ORDERING_DIGEST: ${{ steps.build-ordering.outputs.digest }}
+          WEB_DIGEST: ${{ steps.build-web.outputs.digest }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          cp deploy/scripts/initial-schema.sql release-assets/migrate.sql
+          cp deploy/docker-compose.db.yml release-assets/docker-compose.db.yml
+          cp deploy/docker-compose.slot.yml release-assets/docker-compose.slot.yml
+
+          cat <<EOF > release-assets/release-manifest.json
+          {
+            "version": "${{ github.ref_name }}",
+            "git_sha": "${{ github.sha }}",
+            "catalog_image": "ghcr.io/${OWNER}/ticketflow-l10-catalog@${CATALOG_DIGEST}",
+            "ordering_image": "ghcr.io/${OWNER}/ticketflow-l10-ordering@${ORDERING_DIGEST}",
+            "web_image": "ghcr.io/${OWNER}/ticketflow-l10-web@${WEB_DIGEST}"
+          }
+          EOF
+
+          tar -czf release-assets/deploy-bundle.tar.gz -C deploy nginx scripts config
+
+          (
+            cd release-assets
+            sha256sum release-manifest.json migrate.sql docker-compose.db.yml docker-compose.slot.yml deploy-bundle.tar.gz > SHA256SUMS
+          )
+
+      - name: Publish Draft GitHub Release via gh CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Creating as --draft avoids the GITHUB_TOKEN anti-recursion block:
+          # once a release manager reviews and clicks "Publish release",
+          # cd-platform.yml triggers automatically via `on: release: types: [published]`.
+          gh release create "${{ github.ref_name }}" release-assets/* \
+            --repo "${{ github.repository }}" \
+            --title "${{ github.ref_name }}" \
+            --generate-notes \
+            --draft

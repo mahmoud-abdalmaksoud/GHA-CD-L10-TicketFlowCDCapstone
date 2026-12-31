@@ -1,0 +1,91 @@
+name: Toggle Production Feature Flag
+
+on:
+  workflow_dispatch:
+    inputs:
+      feature_name:
+        description: 'Feature flag name'
+        required: true
+        type: choice
+        options:
+          - FlashDiscounts
+          - MaintenanceBanner
+      enabled:
+        description: 'Enable or disable feature flag'
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ticketflow-l10-feature-toggle
+  cancel-in-progress: false
+
+jobs:
+  toggle:
+    runs-on: ubuntu-24.04
+    environment:
+      name: prod-ga-100
+      url: ${{ vars.PROD_PUBLIC_URL }}
+    steps:
+      - name: Configure SSH safely
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+
+      - name: Atomically update features.json and verify zero-restart reload
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          PROD_PUBLIC_URL: ${{ vars.PROD_PUBLIC_URL }}
+          FEATURE_NAME: ${{ inputs.feature_name }}
+          ENABLED: ${{ inputs.enabled }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts"
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "set -euo pipefail
+             ACTIVE=\$(cat /opt/ticketflow-l10/state/active-slot 2>/dev/null || echo blue)
+             CONTAINER=\$(docker ps --filter \"label=com.docker.compose.project=ticketflow-l10-\${ACTIVE}\" --filter \"label=com.docker.compose.service=ordering-api\" --format '{{.Names}}' | head -n1)
+             BEFORE_STARTED=\$(docker inspect -f '{{.State.StartedAt}}' \"\$CONTAINER\")
+
+             CONFIG_FILE='/opt/ticketflow-l10/config/features.json'
+             TMP_FILE='/opt/ticketflow-l10/config/.features.json.tmp'
+             jq --arg k '${FEATURE_NAME}' --argjson v ${ENABLED} '.FeatureManagement[\$k] = \$v' \"\$CONFIG_FILE\" > \"\$TMP_FILE\"
+             chmod 0644 \"\$TMP_FILE\"
+             mv -f \"\$TMP_FILE\" \"\$CONFIG_FILE\"
+
+             # Wait briefly for polling file watcher to reload features.json
+             sleep 3
+             if [[ '${FEATURE_NAME}' == 'FlashDiscounts' ]]; then
+               JSON_KEY='flashDiscounts'
+             else
+               JSON_KEY='maintenanceBanner'
+             fi
+             ACTUAL=\$(curl -fsS '${PROD_PUBLIC_URL}/api/features' | jq -r --arg k \"\$JSON_KEY\" '.[\$k]')
+             AFTER_STARTED=\$(docker inspect -f '{{.State.StartedAt}}' \"\$CONTAINER\")
+
+             echo \"Feature \${JSON_KEY}: expected=${ENABLED} actual=\${ACTUAL}\"
+             echo \"Container StartedAt before=\${BEFORE_STARTED} after=\${AFTER_STARTED}\"
+             test \"\$ACTUAL\" == '${ENABLED}'
+             test \"\$BEFORE_STARTED\" == \"\$AFTER_STARTED\"
+             echo \"\$(date -u +%Y-%m-%dT%H:%M:%SZ) feature_toggle ${FEATURE_NAME}=${ENABLED} zero_restart=true\" >> /opt/ticketflow-l10/logs/deployments.log"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+      - name: Publish feature toggle summary
+        if: always()
+        run: |
+          {
+            echo "## Production Feature Toggle"
+            echo "- Feature: \`${{ inputs.feature_name }}\` = \`${{ inputs.enabled }}\`"
+            echo "- Zero-restart verified: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

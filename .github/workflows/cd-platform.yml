@@ -1,0 +1,460 @@
+name: CD TicketFlow Platform
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to deploy (e.g. v1.0.0)'
+        required: true
+        type: string
+      canary_error_rate_percent:
+        description: 'Fault injection: canary 5xx rate % (0 for normal)'
+        required: false
+        type: string
+        default: '0'
+      simulate_latency_ms:
+        description: 'Fault injection: simulated latency ms (0 for normal)'
+        required: false
+        type: string
+        default: '0'
+      simulate_dep_down:
+        description: 'Fault injection: simulate DB outage in readiness'
+        required: false
+        type: string
+        default: 'false'
+      allow_contract_migration:
+        description: 'Authorize destructive contract migration (v3.0.0+)'
+        required: false
+        type: string
+        default: 'false'
+
+permissions:
+  contents: read
+
+# Never cancel an active deployment mid-migration or mid-traffic-switch!
+concurrency:
+  group: cd-ticketflow-platform
+  cancel-in-progress: false
+
+jobs:
+  resolve-release:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.rel.outputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: rel
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.release.tag_name || inputs.release_tag }}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid semantic release tag: ${TAG}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  deploy-staging:
+    needs: resolve-release
+    uses: ./.github/workflows/_reusable-vps-deploy.yml
+    with:
+      release_tag: ${{ needs.resolve-release.outputs.tag }}
+      environment_name: staging
+      target_slot: staging
+      aspnetcore_environment: Staging
+      catalog_port: '5001'
+      ordering_port: '5002'
+      web_port: '5101'
+      canary_error_rate_percent: '0'
+      simulate_latency_ms: '0'
+      simulate_dep_down: 'false'
+      allow_contract_migration: ${{ inputs.allow_contract_migration || 'false' }}
+    secrets: inherit
+
+  verify-staging:
+    needs: [resolve-release, deploy-staging]
+    runs-on: ubuntu-24.04
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_PUBLIC_URL }}
+    steps:
+      - name: Checkout E2E tests and scripts
+        uses: actions/checkout@v4
+
+      - name: Wait for Staging readiness (Catalog + Ordering)
+        run: |
+          set -euo pipefail
+          bash deploy/scripts/wait-for-ready.sh "${{ vars.STAGING_PUBLIC_URL }}/health/catalog/ready" 30 2
+          bash deploy/scripts/wait-for-ready.sh "${{ vars.STAGING_PUBLIC_URL }}/health/ordering/ready" 30 2
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build E2E project and install Playwright Chromium
+        run: |
+          set -euo pipefail
+          dotnet build tests/TicketFlow.E2E/TicketFlow.E2E.csproj -c Release
+          pwsh tests/TicketFlow.E2E/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
+
+      - name: Run Playwright E2E on Staging
+        env:
+          APP_BASE_URL: ${{ vars.STAGING_PUBLIC_URL }}
+        run: |
+          dotnet test tests/TicketFlow.E2E/TicketFlow.E2E.csproj -c Release --no-build \
+            --logger "trx;LogFileName=staging-e2e.trx" \
+            --results-directory TestResults
+
+      - name: Upload Staging E2E artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-e2e-results-${{ needs.resolve-release.outputs.tag }}
+          path: TestResults/
+          retention-days: 7
+
+      - name: Publish Staging E2E Summary
+        if: always()
+        run: |
+          {
+            echo "## Staging Verification (${{ needs.resolve-release.outputs.tag }})"
+            echo "- Target: ${{ vars.STAGING_PUBLIC_URL }}"
+            echo "- Job status: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  approve-prod-entry:
+    needs: [resolve-release, verify-staging]
+    runs-on: ubuntu-24.04
+    environment: prod-ring-0
+    steps:
+      - name: Production entry gate approved
+        run: echo "Approved production deployment for ${{ needs.resolve-release.outputs.tag }}."
+
+  resolve-prod-slots:
+    needs: [resolve-release, approve-prod-entry]
+    runs-on: ubuntu-24.04
+    environment: prod-execute
+    outputs:
+      stable_slot: ${{ steps.slots.outputs.stable_slot }}
+      canary_slot: ${{ steps.slots.outputs.canary_slot }}
+      canary_catalog_port: ${{ steps.slots.outputs.canary_catalog_port }}
+      canary_ordering_port: ${{ steps.slots.outputs.canary_ordering_port }}
+      canary_web_port: ${{ steps.slots.outputs.canary_web_port }}
+    steps:
+      - name: Configure SSH safely
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+
+      - name: Read active GA slot from Production VPS
+        id: slots
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts"
+          ACTIVE="$(ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" "cat /opt/ticketflow-l10/state/active-slot 2>/dev/null || echo blue")"
+          if [[ "$ACTIVE" == "green" ]]; then
+            echo "stable_slot=green" >> "$GITHUB_OUTPUT"
+            echo "canary_slot=blue" >> "$GITHUB_OUTPUT"
+            echo "canary_catalog_port=10201" >> "$GITHUB_OUTPUT"
+            echo "canary_ordering_port=10202" >> "$GITHUB_OUTPUT"
+            echo "canary_web_port=10211" >> "$GITHUB_OUTPUT"
+          else
+            echo "stable_slot=blue" >> "$GITHUB_OUTPUT"
+            echo "canary_slot=green" >> "$GITHUB_OUTPUT"
+            echo "canary_catalog_port=10221" >> "$GITHUB_OUTPUT"
+            echo "canary_ordering_port=10222" >> "$GITHUB_OUTPUT"
+            echo "canary_web_port=10231" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+  deploy-prod-canary:
+    needs: [resolve-release, resolve-prod-slots]
+    uses: ./.github/workflows/_reusable-vps-deploy.yml
+    with:
+      release_tag: ${{ needs.resolve-release.outputs.tag }}
+      environment_name: prod-execute
+      target_slot: ${{ needs.resolve-prod-slots.outputs.canary_slot }}
+      aspnetcore_environment: Production
+      catalog_port: ${{ needs.resolve-prod-slots.outputs.canary_catalog_port }}
+      ordering_port: ${{ needs.resolve-prod-slots.outputs.canary_ordering_port }}
+      web_port: ${{ needs.resolve-prod-slots.outputs.canary_web_port }}
+      canary_error_rate_percent: ${{ inputs.canary_error_rate_percent || '0' }}
+      simulate_latency_ms: ${{ inputs.simulate_latency_ms || '0' }}
+      simulate_dep_down: ${{ inputs.simulate_dep_down || 'false' }}
+      allow_contract_migration: ${{ inputs.allow_contract_migration || 'false' }}
+    secrets: inherit
+
+  prod-ring-0:
+    needs: [resolve-release, resolve-prod-slots, deploy-prod-canary]
+    runs-on: ubuntu-24.04
+    environment:
+      name: prod-execute
+      url: ${{ vars.PROD_PUBLIC_URL }}
+    steps:
+      - name: Checkout E2E tests and scripts
+        uses: actions/checkout@v4
+
+      - name: Configure SSH safely
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+
+      - name: Render Nginx Ring 0 (0% public traffic, X-Ring canary enabled)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          PROD_SERVER_NAME: ${{ vars.PROD_SERVER_NAME }}
+          STABLE_SLOT: ${{ needs.resolve-prod-slots.outputs.stable_slot }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts"
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "bash /opt/ticketflow-l10/current/deploy/scripts/render-canary-weight.sh 0 /opt/ticketflow-l10/current/deploy/nginx/canary-template.conf '${PROD_SERVER_NAME}' '${STABLE_SLOT}'"
+
+      - name: Wait for Canary readiness via X-Ring header
+        env:
+          RING_HEADER: canary
+        run: |
+          set -euo pipefail
+          bash deploy/scripts/wait-for-ready.sh "${{ vars.PROD_PUBLIC_URL }}/health/catalog/ready" 20 2
+          bash deploy/scripts/wait-for-ready.sh "${{ vars.PROD_PUBLIC_URL }}/health/ordering/ready" 20 2
+
+      - name: Setup .NET 10 and Playwright
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run Ring 0 Playwright E2E (X-Ring canary)
+        env:
+          APP_BASE_URL: ${{ vars.PROD_PUBLIC_URL }}
+          TEST_RING_HEADER: canary
+        run: |
+          set -euo pipefail
+          dotnet build tests/TicketFlow.E2E/TicketFlow.E2E.csproj -c Release
+          pwsh tests/TicketFlow.E2E/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
+          dotnet test tests/TicketFlow.E2E/TicketFlow.E2E.csproj -c Release --no-build \
+            --logger "trx;LogFileName=ring0-e2e.trx" \
+            --results-directory TestResults
+
+      - name: Upload Ring 0 E2E artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ring0-e2e-results-${{ needs.resolve-release.outputs.tag }}
+          path: TestResults/
+          retention-days: 7
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Production Ring 0 (${{ needs.resolve-release.outputs.tag }})"
+            echo "- Stable Slot: \`${{ needs.resolve-prod-slots.outputs.stable_slot }}\`"
+            echo "- Canary Slot: \`${{ needs.resolve-prod-slots.outputs.canary_slot }}\`"
+            echo "- Result: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  prod-canary-10:
+    needs: [resolve-release, resolve-prod-slots, prod-ring-0]
+    runs-on: ubuntu-24.04
+    environment:
+      name: prod-canary-10
+      url: ${{ vars.PROD_PUBLIC_URL }}
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+
+      - name: Configure SSH safely
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+
+      - name: Shift 10% traffic, probe, and analyze canary telemetry
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          PROD_SERVER_NAME: ${{ vars.PROD_SERVER_NAME }}
+          PROD_PUBLIC_URL: ${{ vars.PROD_PUBLIC_URL }}
+          STABLE_SLOT: ${{ needs.resolve-prod-slots.outputs.stable_slot }}
+          CATALOG_CANARY_PORT: ${{ needs.resolve-prod-slots.outputs.canary_catalog_port }}
+          ORDERING_CANARY_PORT: ${{ needs.resolve-prod-slots.outputs.canary_ordering_port }}
+          WEB_CANARY_PORT: ${{ needs.resolve-prod-slots.outputs.canary_web_port }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts"
+          SINCE_ISO="$(ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" "date -Iseconds")"
+
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "bash /opt/ticketflow-l10/current/deploy/scripts/render-canary-weight.sh 10 /opt/ticketflow-l10/current/deploy/nginx/canary-template.conf '${PROD_SERVER_NAME}' '${STABLE_SLOT}'"
+
+          bash deploy/scripts/load-probe.sh "$PROD_PUBLIC_URL" 80 0.1 canary || true
+
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "SINCE_ISO='${SINCE_ISO}' CATALOG_CANARY_PORT='${CATALOG_CANARY_PORT}' ORDERING_CANARY_PORT='${ORDERING_CANARY_PORT}' WEB_CANARY_PORT='${WEB_CANARY_PORT}' \
+             bash /opt/ticketflow-l10/current/deploy/scripts/analyze-canary-telemetry.sh /var/log/nginx/ticketflow-telemetry.log 20 2.0 1.5"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+  prod-canary-30:
+    needs: [resolve-release, resolve-prod-slots, prod-canary-10]
+    runs-on: ubuntu-24.04
+    environment:
+      name: prod-canary-30
+      url: ${{ vars.PROD_PUBLIC_URL }}
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+
+      - name: Configure SSH safely
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+
+      - name: Shift 30% traffic, probe, and analyze canary telemetry
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          PROD_SERVER_NAME: ${{ vars.PROD_SERVER_NAME }}
+          PROD_PUBLIC_URL: ${{ vars.PROD_PUBLIC_URL }}
+          STABLE_SLOT: ${{ needs.resolve-prod-slots.outputs.stable_slot }}
+          CATALOG_CANARY_PORT: ${{ needs.resolve-prod-slots.outputs.canary_catalog_port }}
+          ORDERING_CANARY_PORT: ${{ needs.resolve-prod-slots.outputs.canary_ordering_port }}
+          WEB_CANARY_PORT: ${{ needs.resolve-prod-slots.outputs.canary_web_port }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts"
+          SINCE_ISO="$(ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" "date -Iseconds")"
+
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "bash /opt/ticketflow-l10/current/deploy/scripts/render-canary-weight.sh 30 /opt/ticketflow-l10/current/deploy/nginx/canary-template.conf '${PROD_SERVER_NAME}' '${STABLE_SLOT}'"
+
+          bash deploy/scripts/load-probe.sh "$PROD_PUBLIC_URL" 80 0.1 canary || true
+
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "SINCE_ISO='${SINCE_ISO}' CATALOG_CANARY_PORT='${CATALOG_CANARY_PORT}' ORDERING_CANARY_PORT='${ORDERING_CANARY_PORT}' WEB_CANARY_PORT='${WEB_CANARY_PORT}' \
+             bash /opt/ticketflow-l10/current/deploy/scripts/analyze-canary-telemetry.sh /var/log/nginx/ticketflow-telemetry.log 20 2.0 1.5"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+  prod-ga-100:
+    needs: [resolve-release, resolve-prod-slots, prod-canary-30]
+    runs-on: ubuntu-24.04
+    environment:
+      name: prod-ga-100
+      url: ${{ vars.PROD_PUBLIC_URL }}
+    steps:
+      - name: Configure SSH safely
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+
+      - name: Promote Canary to 100% GA and record active slot
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          PROD_SERVER_NAME: ${{ vars.PROD_SERVER_NAME }}
+          STABLE_SLOT: ${{ needs.resolve-prod-slots.outputs.stable_slot }}
+          CANARY_SLOT: ${{ needs.resolve-prod-slots.outputs.canary_slot }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts"
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "bash /opt/ticketflow-l10/current/deploy/scripts/render-canary-weight.sh 100 /opt/ticketflow-l10/current/deploy/nginx/canary-template.conf '${PROD_SERVER_NAME}' '${STABLE_SLOT}' && \
+             mkdir -p /opt/ticketflow-l10/state && \
+             printf '%s\n' '${CANARY_SLOT}' > /opt/ticketflow-l10/state/active-slot.tmp && \
+             mv -f /opt/ticketflow-l10/state/active-slot.tmp /opt/ticketflow-l10/state/active-slot && \
+             echo \"\$(date -u +%Y-%m-%dT%H:%M:%SZ) ga_promoted=${RELEASE_TAG} active_slot=${CANARY_SLOT} standby_slot=${STABLE_SLOT}\" >> /opt/ticketflow-l10/logs/deployments.log"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+  auto-rollback:
+    needs: [resolve-release, resolve-prod-slots, prod-ring-0, prod-canary-10, prod-canary-30]
+    if: >-
+      always() && (
+        needs.prod-ring-0.result == 'failure' ||
+        needs.prod-canary-10.result == 'failure' ||
+        needs.prod-canary-30.result == 'failure'
+      )
+    runs-on: ubuntu-24.04
+    environment: prod-auto-rollback
+    steps:
+      - name: Configure SSH safely
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+
+      - name: Revert Production traffic to 0% Canary (Zero DB Data Loss)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          PROD_SERVER_NAME: ${{ vars.PROD_SERVER_NAME }}
+          STABLE_SLOT: ${{ needs.resolve-prod-slots.outputs.stable_slot }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts"
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" \
+            "bash /opt/ticketflow-l10/current/deploy/scripts/render-canary-weight.sh 0 /opt/ticketflow-l10/current/deploy/nginx/canary-template.conf '${PROD_SERVER_NAME}' '${STABLE_SLOT}' && \
+             echo \"\$(date -u +%Y-%m-%dT%H:%M:%SZ) auto_rollback=${RELEASE_TAG} kept_stable_slot=${STABLE_SLOT}\" >> /opt/ticketflow-l10/logs/deployments.log"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+      - name: Rollback summary
+        if: always()
+        run: |
+          {
+            echo "## Automated Canary Rollback Triggered (${{ needs.resolve-release.outputs.tag }})"
+            echo "- Kept stable slot: \`${{ needs.resolve-prod-slots.outputs.stable_slot }}\` (100% traffic)"
+            echo "- SQL Server data untouched (Zero Data Loss)"
+          } >> "$GITHUB_STEP_SUMMARY"
