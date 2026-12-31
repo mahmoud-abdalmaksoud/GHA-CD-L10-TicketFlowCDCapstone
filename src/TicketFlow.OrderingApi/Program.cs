@@ -151,11 +151,20 @@ app.MapPost("/api/orders", async (CreateOrderRequest req, IServiceProvider sp, I
     }
 
     var discount = await features.IsEnabledAsync("FlashDiscounts");
+    var trimmedName = (req.CustomerName ?? string.Empty).Trim();
+    var spaceIdx = trimmedName.IndexOf(' ');
+    var firstName = spaceIdx > 0 ? trimmedName[..spaceIdx] : trimmedName;
+    var lastName = spaceIdx > 0 ? trimmedName[(spaceIdx + 1)..].Trim() : string.Empty;
+    if (firstName.Length > 100) firstName = firstName[..100];
+    if (lastName.Length > 100) lastName = lastName[..100];
+
     var order = new TicketOrder
     {
         EventId = req.EventId,
         EventTitle = req.EventTitle,
-        CustomerName = req.CustomerName,
+        CustomerName = trimmedName,
+        FirstName = firstName,
+        LastName = lastName,
         Quantity = req.Quantity,
         TotalPrice = OrderPricingCalculator.CalculateTotal(req.UnitPrice, req.Quantity, discount),
         CreatedAtUtc = DateTime.UtcNow

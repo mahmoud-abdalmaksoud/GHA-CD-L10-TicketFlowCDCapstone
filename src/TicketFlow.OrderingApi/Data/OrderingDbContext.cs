@@ -8,6 +8,8 @@ public sealed class TicketOrder
     public int EventId { get; set; }
     public string EventTitle { get; set; } = string.Empty;
     public string CustomerName { get; set; } = string.Empty;
+    public string? FirstName { get; set; }
+    public string? LastName { get; set; }
     public int Quantity { get; set; }
     public decimal TotalPrice { get; set; }
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
@@ -37,6 +39,8 @@ public sealed class OrderingDbContext(DbContextOptions<OrderingDbContext> option
             e.HasKey(x => x.Id);
             e.Property(x => x.EventTitle).HasMaxLength(200).IsRequired();
             e.Property(x => x.CustomerName).HasMaxLength(200).IsRequired();
+            e.Property(x => x.FirstName).HasMaxLength(100);
+            e.Property(x => x.LastName).HasMaxLength(100);
             e.Property(x => x.TotalPrice).HasPrecision(10, 2);
         });
     }
