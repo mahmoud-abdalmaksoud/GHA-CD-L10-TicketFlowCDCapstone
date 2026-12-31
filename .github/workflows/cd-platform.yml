@@ -102,6 +102,7 @@ jobs:
       - name: Run Playwright E2E on Staging
         env:
           APP_BASE_URL: ${{ vars.STAGING_PUBLIC_URL }}
+          EXPECT_SEEDED_EVENTS: 'true'
         run: |
           dotnet test tests/TicketFlow.E2E/TicketFlow.E2E.csproj -c Release --no-build \
             --logger "trx;LogFileName=staging-e2e.trx" \
@@ -246,6 +247,7 @@ jobs:
         env:
           APP_BASE_URL: ${{ vars.PROD_PUBLIC_URL }}
           TEST_RING_HEADER: canary
+          EXPECT_SEEDED_EVENTS: 'false'
         run: |
           set -euo pipefail
           dotnet build tests/TicketFlow.E2E/TicketFlow.E2E.csproj -c Release

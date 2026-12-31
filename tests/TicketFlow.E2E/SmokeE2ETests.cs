@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.Playwright;
 using Xunit;
 
@@ -11,6 +12,9 @@ public sealed class SmokeE2ETests
 
     private static string? RingHeader =>
         Environment.GetEnvironmentVariable("TEST_RING_HEADER");
+
+    private static bool ExpectSeededEvents =>
+        string.Equals(Environment.GetEnvironmentVariable("EXPECT_SEEDED_EVENTS"), "true", StringComparison.OrdinalIgnoreCase);
 
     [Fact]
     [Trait("Category", "E2E")]
@@ -31,9 +35,39 @@ public sealed class SmokeE2ETests
         Assert.NotNull(response);
         Assert.True(response!.Ok, $"Expected 2xx from {BaseUrl}, got {response.Status}");
 
-        await page.WaitForSelectorAsync("[data-testid='event-card']", new() { Timeout = 10000 });
-        var count = await page.Locator("[data-testid='event-card']").CountAsync();
-        Assert.True(count > 0, "Expected at least one event card rendered by Angular SPA.");
+        var envBadge = (await page.Locator("[data-testid='env-badge']").InnerTextAsync()).Trim();
+        var versionBadge = (await page.Locator("[data-testid='version-badge']").InnerTextAsync()).Trim();
+        var slotBadge = (await page.Locator("[data-testid='slot-badge']").InnerTextAsync()).Trim();
+
+        Assert.True(
+            envBadge.Contains("STAGING", StringComparison.OrdinalIgnoreCase) ||
+            envBadge.Contains("PRODUCTION", StringComparison.OrdinalIgnoreCase),
+            $"Unexpected runtime environment badge: '{envBadge}'");
+        Assert.False(envBadge.Contains("UNKNOWN", StringComparison.OrdinalIgnoreCase) || envBadge.Contains("LOCAL", StringComparison.OrdinalIgnoreCase),
+            $"Runtime config was not injected properly: '{envBadge}'");
+        Assert.False(string.IsNullOrWhiteSpace(versionBadge), "Expected version badge to be populated.");
+        Assert.False(string.IsNullOrWhiteSpace(slotBadge), "Expected slot badge to be populated.");
+
+        using var http = new HttpClient { BaseAddress = new Uri(BaseUrl) };
+        if (!string.IsNullOrWhiteSpace(RingHeader))
+            http.DefaultRequestHeaders.Add("X-Ring", RingHeader);
+
+        var eventsRes = await http.GetAsync("/api/catalog/events");
+        Assert.True(eventsRes.IsSuccessStatusCode, $"GET /api/catalog/events failed: {(int)eventsRes.StatusCode}");
+        var eventsJson = await eventsRes.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(eventsJson);
+        Assert.Equal(JsonValueKind.Array, doc.RootElement.ValueKind);
+
+        if (ExpectSeededEvents)
+        {
+            await page.WaitForSelectorAsync("[data-testid='event-card']", new() { Timeout = 10000 });
+            var count = await page.Locator("[data-testid='event-card']").CountAsync();
+            Assert.True(count > 0, "Expected at least one seeded event card in Staging.");
+        }
+        else
+        {
+            Assert.DoesNotContain("Staging DevOps Summit", eventsJson, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     [Fact]

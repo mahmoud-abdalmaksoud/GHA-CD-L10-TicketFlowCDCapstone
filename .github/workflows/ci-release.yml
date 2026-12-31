@@ -78,7 +78,17 @@ jobs:
           rm -rf release-assets
           mkdir -p release-assets
 
-          cp deploy/scripts/initial-schema.sql release-assets/migrate.sql
+          # Concatenate sorted cumulative SQL migrations for deterministic Expand-Contract rollouts
+          if compgen -G "deploy/migrations/*.sql" > /dev/null; then
+            : > release-assets/migrate.sql
+            for f in $(ls -1 deploy/migrations/*.sql | sort); do
+              printf '\n-- === MIGRATION: %s ===\n' "$(basename "$f")" >> release-assets/migrate.sql
+              cat "$f" >> release-assets/migrate.sql
+              printf '\nGO\n' >> release-assets/migrate.sql
+            done
+          else
+            cp deploy/scripts/initial-schema.sql release-assets/migrate.sql
+          fi
           cp deploy/docker-compose.db.yml release-assets/docker-compose.db.yml
           cp deploy/docker-compose.slot.yml release-assets/docker-compose.slot.yml
 
