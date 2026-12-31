@@ -61,14 +61,18 @@ jobs:
              chmod 0644 \"\$TMP_FILE\"
              mv -f \"\$TMP_FILE\" \"\$CONFIG_FILE\"
 
-             # Wait briefly for polling file watcher to reload features.json
-             sleep 3
+             # Poll up to 15s for .NET PollingFileWatcher (4s default interval) to reload features.json
              if [[ '${FEATURE_NAME}' == 'FlashDiscounts' ]]; then
                JSON_KEY='flashDiscounts'
              else
                JSON_KEY='maintenanceBanner'
              fi
-             ACTUAL=\$(curl -fsS '${PROD_PUBLIC_URL}/api/features' | jq -r --arg k \"\$JSON_KEY\" '.[\$k]')
+             ACTUAL='unknown'
+             for attempt in 1 2 3 4 5; do
+               sleep 3
+               ACTUAL=\$(curl -fsS '${PROD_PUBLIC_URL}/api/features' | jq -r --arg k \"\$JSON_KEY\" '.[\$k]')
+               if [[ \"\$ACTUAL\" == '${ENABLED}' ]]; then break; fi
+             done
              AFTER_STARTED=\$(docker inspect -f '{{.State.StartedAt}}' \"\$CONTAINER\")
 
              echo \"Feature \${JSON_KEY}: expected=${ENABLED} actual=\${ACTUAL}\"
