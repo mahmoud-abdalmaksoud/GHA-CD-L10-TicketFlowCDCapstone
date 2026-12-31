@@ -39,6 +39,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[DB] Ensuring TicketFlowDb exists..."
+docker exec "$DB_CONTAINER" mkdir -p /var/opt/mssql/backups
 docker exec -e "SQLCMDPASSWORD=${MSSQL_SA_PASSWORD}" "$DB_CONTAINER" \
   /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -r 1 -I \
   -Q "IF DB_ID('TicketFlowDb') IS NULL CREATE DATABASE [TicketFlowDb];"
